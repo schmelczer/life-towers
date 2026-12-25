@@ -103,68 +103,53 @@ jobs:
 
         with:
           persist-credentials: false
-      - name: Ensure Docker CLI
-        run: |
-          set -eux
-          if ! command -v docker >/dev/null 2>&1; then
-            DOCKER_VERSION=27.5.1
-            curl -fsSL "https://download.docker.com/linux/static/stable/$(uname -m)/docker-${DOCKER_VERSION}.tgz" \
-              | tar -xz -C /usr/local/bin --strip-components=1 docker/docker
-          fi
-          if ! docker compose version >/dev/null 2>&1; then
-            COMPOSE_VERSION=v2.32.4
-            mkdir -p /usr/local/lib/docker/cli-plugins
-            curl -fsSL "https://github.com/docker/compose/releases/download/${COMPOSE_VERSION}/docker-compose-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m)" \
-              -o /usr/local/lib/docker/cli-plugins/docker-compose
-            chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
-          fi
-          docker --version
-          docker compose version
+      - name: Set up Node
+        uses: https://github.com/actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: Start stack
-        run: docker compose -p life-towers -f docker-compose.dev.yml up --build -d
-
-      - name: Wait for /api/v1/health
+      - name: Install backend dependencies
+        working-directory: backend
         run: |
-          set -e
-          cid=$(docker compose -p life-towers -f docker-compose.dev.yml ps -q life-towers)
-          for i in $(seq 1 60); do
-            status=$(docker inspect -f '{{.State.Health.Status}}' "$cid" 2>/dev/null || echo starting)
-            if [ "$status" = healthy ]; then
-              echo "stack healthy after ${i} attempts"
-              exit 0
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          "$HOME/.local/bin/uv" sync --python 3.13 --frozen --no-dev --no-install-project
+
+      - name: Build the app and install Chromium and WebKit
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build -- --base-href=/
+          # Match the development image's service worker settings.
+          rm dist/frontend/browser/ngsw.json
+          cp safety-worker.js dist/frontend/browser/ngsw-worker.js
+          npx playwright install --with-deps --only-shell chromium webkit
+
+      - name: Run Playwright against the local FastAPI server
+        env:
+          CI: "true"
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:8000
+          LIFE_TOWERS_ALLOWED_ORIGIN: ""
+        run: |
+          set -eu
+          data=$(mktemp -d)
+          export LIFE_TOWERS_DB_PATH="$data/life-towers.db"
+          export LIFE_TOWERS_STATIC_DIR="$PWD/frontend/dist/frontend/browser"
+          backend/.venv/bin/uvicorn life_towers.main:app --app-dir backend/src --host 127.0.0.1 --port 8000 >"$data/server.log" 2>&1 &
+          server=$!
+          cleanup() {
+            result=$?
+            kill "$server" 2>/dev/null || true
+            wait "$server" || true
+            if [ "$result" -ne 0 ]; then
+              tail -n 100 "$data/server.log"
             fi
-            sleep 2
-          done
-          echo "stack failed to become healthy" >&2
-          docker compose -p life-towers -f docker-compose.dev.yml logs >&2
-          exit 1
-
-      - name: Run Playwright
-        run: |
-          set -eux
-          # Sibling-container (Docker-out-of-Docker) setup: the host daemon can't
-          # see this job's filesystem, so `-v "$(pwd)/frontend:/work"` would mount
-          # an empty dir. Instead create the container, copy the source IN, run,
-          # then copy artifacts back OUT — all via the CLI, which reads/writes the
-          # job container's filesystem.
-          cid=$(docker create \
-            --network life-towers_default \
-            -e PLAYWRIGHT_BASE_URL=http://life-towers:8000 \
-            -e CI=true \
-            mcr.microsoft.com/playwright:v1.60.0-noble \
-            sh -c 'cd /work && npm ci && npx playwright test')
-          # /work does not exist yet, so cp creates it from frontend's contents.
-          docker cp ./frontend "$cid":/work
-          # Run, but always copy artifacts back even when tests fail.
-          set +e
-          docker start -a "$cid"
-          code=$?
-          set -e
-          docker cp "$cid":/work/playwright-report ./frontend/ || true
-          docker cp "$cid":/work/visuals ./frontend/ || true
-          docker rm -f "$cid" >/dev/null 2>&1 || true
-          exit "$code"
+            rm -r "$data"
+          }
+          trap cleanup EXIT
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/api/v1/health"
+          npm --prefix frontend run test:e2e
 
       - name: Upload Playwright report
         if: always()
@@ -183,11 +168,3 @@ jobs:
           path: frontend/visuals
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Dump container logs on failure
-        if: failure()
-        run: docker compose -p life-towers -f docker-compose.dev.yml logs
-
-      - name: Tear down stack
-        if: always()
-        run: docker compose -p life-towers -f docker-compose.dev.yml down -v
